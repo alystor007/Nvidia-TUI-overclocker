@@ -138,10 +138,21 @@ monitor:
 - **SDR brightness** / **SDR saturation** (HDR only)
 - **Enabled** — disable a monitor (shown only with 2+ monitors)
 
-Changes apply live through `hyprctl` and are also written to a generated
-config file, `~/.config/hypr/monitors-gpu-tui.conf`. You wire it in once by
-adding `source = ~/.config/hypr/monitors-gpu-tui.conf` to your
-`monitors.conf` — the tool never edits that file itself.
+Changes apply live through `hyprctl eval` (Hyprland 0.56+; the old
+`hyprctl keyword monitor` was removed with the hyprlang parser) and are
+verified by reading the live state back — never by exit codes, which lie
+on this API family. They are also written to a generated Lua module,
+`~/.config/hypr/monitors-gpu-tui.lua`. You wire it in once by adding
+`require("hypr.monitors-gpu-tui")` to your `hyprland.lua` — the tool
+never edits that file itself. Runtime changes are volatile: a
+`hyprctl reload` reverts to what the config says, which is what the
+generated module is for.
+
+The tool latches onto the system instead of fighting it: scale and
+position come from whatever the compositor (on Omarchy, the monitor
+panel) currently runs, and the panel is never overridden or disabled.
+Change something in the panel and re-save in the TUI to refresh the
+generated module.
 
 ## Fan control
 

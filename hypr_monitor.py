@@ -4,13 +4,19 @@
 """
 hypr_monitor — Hyprland display state for the TUI.
 
-Reads `hyprctl monitors -j` and applies display changes live via
-`hyprctl keyword monitor <line>`. Persisted state lives in a dedicated
-config file the user sources from their main config once:
+Requires Hyprland 0.56+ (Lua config). Reads `hyprctl monitors -j` and
+applies display changes live via `hyprctl eval 'hl.monitor({...})'` —
+the old `hyprctl keyword monitor` was removed with the hyprlang parser.
+Persisted state is a generated Lua module the user requires from
+hyprland.lua once:
 
-    source = ~/.config/hypr/monitors-gpu-tui.conf
+    require("hypr.monitors-gpu-tui")  ->  ~/.config/hypr/monitors-gpu-tui.lua
 
-Everything is stdlib only: json, os, subprocess, shutil.
+Every apply is verified by reading the live state back: hyprctl exits 0
+even when it rejects a request, and eval answers "ok" even for outputs
+that do not exist — neither is proof of anything.
+
+Everything is stdlib only: json, os, re, shutil, subprocess, time.
 """
 
 import json
@@ -18,21 +24,24 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 # Under sudo, $HOME is /root — use the invoking user's home (SUDO_HOME)
 # so the config path is the same with and without sudo.
 _HOME = os.environ.get("SUDO_HOME") or os.path.expanduser("~")
 HYPR_DIR = os.path.join(_HOME, ".config", "hypr")
-# Generated file — the user sources it from monitors.conf once; the tool
-# owns it entirely and never touches the hand-maintained config.
-DISPLAY_CONF = os.path.join(HYPR_DIR, "monitors-gpu-tui.conf")
+# Generated Lua module — the user requires it from hyprland.lua once
+# (require("hypr.monitors-gpu-tui")); the tool owns the file entirely and
+# never touches the hand-maintained config.
+DISPLAY_LUA = os.path.join(HYPR_DIR, "monitors-gpu-tui.lua")
 
 COLOR_MODES = ("srgb", "wide", "hdr")
 CM_VALUES = ("srgb", "wide", "hdr", "hdredid", "auto")
 
-# VRR modes (the `vrr, <N>` value on a `monitor =` line):
-# 0 = off, 1 = on, 2 = fullscreen only,
-# 3 = fullscreen with video or game content type.
+# VRR modes (the hl.monitor `vrr` field — the old `vrr, <N>` token took
+# the same values): -1 = follow global, 0 = off, 1 = on, 2 = fullscreen
+# only, 3 = fullscreen with video or game content type. The wizard
+# offers 0..3; -1 exists in the API but is not exposed.
 VRR_MODES = (0, 1, 2, 3)
 VRR_LABELS = ("off", "on", "fullscreen only",
               "fullscreen with video or game content type")
@@ -52,8 +61,27 @@ def _hz(r) -> str:
     return str(int(r)) if r == int(r) else f"{r:g}"
 
 
+def _scale(s) -> str:
+    """Scale factor as the config wants it: 1.0 -> '1', 1.5 -> '1.5'."""
+    s = _f(s, 1.0)
+    return str(int(s)) if s == int(s) else f"{s:g}"
+
+
 def hyprctl_available() -> bool:
     return shutil.which("hyprctl") is not None
+
+
+def hyprland_ok() -> bool:
+    """Hyprland >= 0.56 — the Lua-era hl.monitor/eval path is the only
+    supported one (single-path decision, v1.3.0). Parsed from
+    `hyprctl version` ('Hyprland 0.57.2 built from ...')."""
+    r = hyprctl_raw("version")
+    if r is None or r.returncode != 0:
+        return False
+    m = re.search(r"Hyprland (\d+)\.(\d+)", r.stdout or "")
+    if not m:
+        return False
+    return (int(m.group(1)), int(m.group(2))) >= (0, 56)
 
 
 def _caller_sig(uid: int) -> str:
@@ -231,6 +259,10 @@ def parse_monitors(data) -> list:
             "sdr_saturation": _f(m.get("sdr_saturation", m.get("sdrSaturation", 1.0)), 1.0),
             "enabled": bool(enabled),
             "position": (int(_f(m.get("x"))), int(_f(m.get("y")))),
+            # Live compositor scale — what the OS (on Omarchy, the monitor
+            # panel) currently runs. Carried through so generated lines
+            # latch onto it instead of stomping it with a hardcoded 1.
+            "scale": _f(m.get("scale"), 1.0),
         })
     return mons
 
@@ -306,68 +338,207 @@ def color_from_eotf(eotf: str) -> str:
     return "srgb"
 
 
-def build_line(m: dict, *, enabled: bool = True, hz: float | None = None,
+def build_rule(m: dict, *, enabled: bool = True, hz: float | None = None,
                color: str = "srgb", vrr: int | None = 0,
                bitdepth: int = 10,
-               sdr_brightness: float = 1.0, sdr_saturation: float = 1.0) -> str:
-    """A `monitor =` config line for one display.
+               sdr_brightness: float = 1.0, sdr_saturation: float = 1.0) -> dict:
+    """An hl.monitor({...}) rule dict for one display (Hyprland 0.56+).
 
-    vrr is the VRR mode: 0 = off, 1 = on, 2 = fullscreen only, 3 =
-    fullscreen with video/game content type; None = omit the token.
-    sdrbrightness/sdrsaturation are emitted only for HDR (they are
-    no-ops otherwise). bitdepth is the user's choice (8 or 10),
-    emitted for HDR and wide — both need the link negotiated at the
-    chosen depth — hyprctl reports no bit-depth fields at all (its
-    JSON has no bitdepth/bit_depths; upstream issue #4971), so it
-    can't be auto-detected. No luminance tokens — the classic monitor=
-    parser rejects sdr_max_luminance/sdr_min_luminance.
+    vrr: -1 follow global, 0 off, 1 on, 2 fullscreen only, 3 fullscreen
+    with video/game content type; None = omit. sdrbrightness/
+    sdrsaturation are set only for HDR (no-ops otherwise). bitdepth (8
+    or 10) is set for HDR and wide — both need the link negotiated at
+    the chosen depth; `monitors -j` reports no bit-depth field
+    (currentFormat encodes it; upstream issue #4971), so it is not
+    auto-detected.
+
+    A re-enabled monitor gets an explicit disabled = false: restating
+    mode/position/scale alone leaves an output disabled.
+
+    scale is the monitor's live compositor scale — what the OS (on
+    Omarchy, the monitor panel) currently runs — carried from m['scale'],
+    never hardcoded, so a saved rule never stomps a chosen scale.
     """
+    rule = {"output": m["name"]}
     if not enabled:
-        return f"monitor = {m['name']}, disable"
+        rule["disabled"] = True
+        return rule
+    rule["disabled"] = False
     nat = native_mode(m)
     h = _f(hz) if hz else nat["hz"]
     pos = m.get("position", (0, 0))
-    parts = [f"monitor = {m['name']}", f"{nat['w']}x{nat['h']}@{_hz(h)}",
-             f"{pos[0]}x{pos[1]}", "1"]
+    rule["mode"] = f"{nat['w']}x{nat['h']}@{_hz(h)}"
+    rule["position"] = f"{pos[0]}x{pos[1]}"
+    rule["scale"] = _f(m.get("scale", 1.0), 1.0)
     if vrr is not None:
-        parts += ["vrr", str(int(vrr))]
+        rule["vrr"] = int(vrr)
     if color in CM_VALUES and color != "srgb":
-        parts += ["cm", color]
+        rule["cm"] = color
     if color in ("hdr", "wide"):
         # Both HDR and wide color space need the link negotiated at the
-        # chosen depth (Hyprland warns on wide without 10-bit), so the
-        # token is emitted for either; sdrbrightness/sdrsaturation are
-        # HDR-only below.
+        # chosen depth (Hyprland warns on wide without 10-bit).
         bd = int(bitdepth)
         if bd in (8, 10):
-            parts += ["bitdepth", str(bd)]
+            rule["bitdepth"] = bd
     if color == "hdr":
         b, s = round(float(sdr_brightness), 2), round(float(sdr_saturation), 2)
         if b != 1.0:
-            parts += ["sdrbrightness", f"{b:.2f}"]
+            rule["sdrbrightness"] = b
         if s != 1.0:
-            parts += ["sdrsaturation", f"{s:.2f}"]
-    return ", ".join(parts)
+            rule["sdrsaturation"] = s
+    return rule
 
 
-def apply_line(line: str) -> tuple[bool, str]:
-    """`hyprctl keyword monitor <line>` — live, volatile, no reload."""
-    r = hyprctl_raw("keyword", "monitor", line)
+def _lua_value(v) -> str:
+    """One Lua literal for an eval expression: bools and numbers bare,
+    strings single-quoted with backslash and quote escaped."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    s = str(v).replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{s}'"
+
+
+def rule_to_lua(rule: dict) -> str:
+    """The `hl.monitor({...})` call string for `hyprctl eval`.
+
+    Keys are emitted unquoted (all are valid Lua identifiers); insertion
+    order is kept, so `output` stays first.
+    """
+    items = ", ".join(f"{k} = {_lua_value(v)}" for k, v in rule.items())
+    return f"hl.monitor({{{items}}})"
+
+
+def _live_raw() -> dict:
+    """Raw `hyprctl monitors -j` payload keyed by output name ({} on any
+    failure)."""
+    if not hyprctl_available():
+        return {}
+    r = hyprctl_raw("monitors", "-j")
+    if r is None or r.returncode != 0:
+        return {}
+    try:
+        data = json.loads(r.stdout)
+    except (ValueError, TypeError):
+        return {}
+    if isinstance(data, dict):
+        data = data.get("monitors", [])
+    if not isinstance(data, list):
+        return {}
+    return {str(m.get("name") or ""): m for m in data if isinstance(m, dict)}
+
+
+def _verify_once(rule: dict, live) -> list:
+    """Single-snapshot read-back comparison; [] = OK, else one message
+    per mismatch.
+
+    hyprctl exits 0 on rejected requests and eval says "ok" for outputs
+    that do not exist, so the read-back is the only trustworthy success
+    signal — a monitor missing from it is itself a failure. Checks the
+    structural fields that round-trip reliably (presence, mode,
+    position, scale, SDR values when set); cm/bitdepth/vrr have no
+    reliable read-back field and are not verified. A disabled monitor
+    may drop out of `monitors -j` entirely — absence passes a disable
+    rule.
+    """
+    name = str(rule.get("output", ""))
+    if rule.get("disabled") is True:
+        if live is not None and not live.get("disabled", False):
+            return ["still enabled after disable"]
+        return []
+    if live is None:
+        return [f"output {name} not in read-back"]
+    if live.get("disabled", False):
+        return ["still disabled after enable"]
+    problems = []
+    mm = _MODE_RE.match(str(rule.get("mode", "")))
+    if mm:
+        a = live.get("active_mode") if isinstance(live.get("active_mode"), dict) else {}
+        w = int(_f(a.get("width"), _f(live.get("width"))))
+        h = int(_f(a.get("height"), _f(live.get("height"))))
+        hz = _f(a.get("refresh_rate"), _f(a.get("refreshRate"),
+                                         _f(live.get("refresh_rate"),
+                                             _f(live.get("refreshRate")))))
+        if (w, h) != (int(mm.group(1)), int(mm.group(2))) or \
+                round(hz, 2) != round(_f(mm.group(3)), 2):
+            problems.append(f"mode {w}x{h}@{hz:g} != {mm.group(0)}")
+    pos = str(rule.get("position", ""))
+    if "x" in pos:
+        px, _, py = pos.partition("x")
+        if (int(_f(live.get("x"))), int(_f(live.get("y")))) != (int(_f(px)), int(_f(py))):
+            problems.append(f"position {live.get('x')}x{live.get('y')} != {pos}")
+    if "scale" in rule and \
+            round(_f(live.get("scale"), 1.0), 4) != round(_f(rule["scale"], 1.0), 4):
+        problems.append(f"scale {live.get('scale')} != {rule['scale']}")
+    for k, spellings in (("sdrbrightness", ("sdr_brightness", "sdrBrightness")),
+                         ("sdrsaturation", ("sdr_saturation", "sdrSaturation"))):
+        if k in rule:
+            got = None
+            for spelling in spellings:
+                if spelling in live:
+                    got = _f(live[spelling])
+                    break
+            if got is not None and round(got, 2) != round(_f(rule[k]), 2):
+                problems.append(f"{k} {got} != {rule[k]}")
+    return problems
+
+
+def _verify_rule(rule: dict, grace_s: float = 3.0) -> list:
+    """Read-back verification with a grace period.
+
+    The compositor defers some fields — SDR values update asynchronously
+    (observed on 0.57.2: the change lands a second or so after the eval)
+    and a mode switch needs link retraining — so mismatches are re-
+    queried every 0.25s until they resolve or grace_s expires. A first-
+    snapshot match returns immediately; the wait is only paid by changes
+    that are genuinely slow or genuinely failed.
+    """
+    name = str(rule.get("output", ""))
+    deadline = time.monotonic() + grace_s
+    problems = [f"output {name} not in read-back"]
+    while True:
+        problems = _verify_once(rule, _live_raw().get(name))
+        if not problems or time.monotonic() >= deadline:
+            return problems
+        time.sleep(0.25)
+
+
+def apply_rule(rule: dict) -> tuple[bool, str]:
+    """Apply one hl.monitor rule live via `hyprctl eval`, verified.
+
+    Runtime override — `hyprctl reload` reverts to the on-disk config;
+    the generated Lua module (persist_file) is what survives a reload.
+    Success means the read-back matches (polled within a short grace
+    period — the compositor defers some fields), never the exit code or
+    "ok".
+    """
+    expr = rule_to_lua(rule)
+    r = hyprctl_raw("eval", expr)
     if r is None:
         return False, "hyprctl not available"
     out = (r.stderr or r.stdout).strip()
     if r.returncode != 0:
         return False, out or f"hyprctl rc={r.returncode}"
-    return True, out
+    problems = _verify_rule(rule)
+    if problems:
+        return False, "; ".join(problems) + (f" (eval said: {out})" if out else "")
+    return True, out or "ok"
 
 
-def persist_file(path: str, lines: list) -> bool:
-    """Write the generated config atomically (tmp + rename)."""
+def persist_file(path: str, rules: list) -> bool:
+    """Write the generated Lua module atomically (tmp + rename).
+
+    `rules` are hl.monitor rule dicts; the file holds one call each.
+    Wiring is the user's one-time job: require("hypr.monitors-gpu-tui")
+    in hyprland.lua (the file's header comment says so).
+    """
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        content = ("# generated by nvidia-tui-overclocker — do not edit by hand;\n"
-                   "# re-generated every time the display wizard saves\n\n")
-        content += "\n".join(lines) + "\n"
+        content = ("-- generated by nvidia-tui-overclocker — do not edit by hand;\n"
+                   "-- re-generated every time the display wizard saves.\n"
+                   "-- wire once from hyprland.lua:  require(\"hypr.monitors-gpu-tui\")\n\n")
+        content += "\n".join(rule_to_lua(r) for r in rules) + "\n"
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             f.write(content)
@@ -380,7 +551,7 @@ def persist_file(path: str, lines: list) -> bool:
 def load_display_state() -> dict:
     """Last-saved per-monitor display options (wizard defaults)."""
     try:
-        with open(os.path.join(os.path.dirname(DISPLAY_CONF), "gpu-tui-display.json")) as f:
+        with open(os.path.join(HYPR_DIR, "gpu-tui-display.json")) as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
@@ -388,7 +559,7 @@ def load_display_state() -> dict:
 
 
 def save_display_state(state: dict) -> bool:
-    path = os.path.join(os.path.dirname(DISPLAY_CONF), "gpu-tui-display.json")
+    path = os.path.join(HYPR_DIR, "gpu-tui-display.json")
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:

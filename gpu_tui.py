@@ -19,8 +19,9 @@ Keys:
 
 Profiles live in ~/.config/gpu-tui/profiles.json — the single file the OC
 scripts read. /tmp/gpu_oc_active marks that an OC is currently applied.
-Display options persist to ~/.config/hypr/monitors-gpu-tui.conf (a file
-you source from monitors.conf once — see the hypr_monitor module).
+Display options persist to ~/.config/hypr/monitors-gpu-tui.lua (a
+generated Lua module you require from hyprland.lua once — see the
+hypr_monitor module; Hyprland 0.56+).
 """
 
 import curses
@@ -36,7 +37,7 @@ try:
 except ImportError:
     hypr_monitor = None
 
-__version__ = "1.2.0"   # bump in the same commit as the git tag
+__version__ = "1.3.0"   # bump in the same commit as the git tag
 
 # ============================================================
 #  SCRIPTS
@@ -484,10 +485,11 @@ def new_profile(stdscr, sh: int, sw: int, profiles: dict) -> tuple[str, str]:
 # ============================================================
 # One row per monitor under ReBAR, edited through the display wizard
 # (jumpstart-style centered field box). Live changes go via
-# `hyprctl keyword monitor`; saves also rewrite the generated config
-# file (sourced from the user's monitors.conf). The section is always
-# visible when hyprctl is available; state is cached and re-queried on
-# demand (e / after a save), never on the 2s telemetry cadence.
+# `hyprctl eval 'hl.monitor({...})'`, read-back verified; saves also
+# rewrite the generated Lua module (required from the user's
+# hyprland.lua once). The section is visible when a supported Hyprland
+# (0.56+) is available; state is cached and re-queried on demand (e /
+# after a save), never on the 2s telemetry cadence.
 
 DISPLAY_MS = 15000   # refresh the display cache at most every 15s
 
@@ -524,12 +526,14 @@ def _read_key(stdscr, restore_ms=100):
 
 
 def _display_ok() -> bool:
-    return hypr_monitor is not None and hypr_monitor.hyprctl_available()
+    return (hypr_monitor is not None and hypr_monitor.hyprctl_available()
+            and hypr_monitor.hyprland_ok())
 
 
 def _display_init():
-    """(rows, selected) for the Display section: ([], 0) when Hyprland
-    is not running, else one row per monitor (disabled ones included)."""
+    """(rows, selected) for the Display section: ([], 0) when no
+    supported Hyprland (0.56+) is running, else one row per monitor
+    (disabled ones included)."""
     if not _display_ok():
         return [], 0
     mons = hypr_monitor.get_monitors()
@@ -599,15 +603,15 @@ def _display_summary(m: dict) -> str:
     return f"{m['name']}  {a['w']}x{a['h']}@{hypr_monitor._hz(hz)}  {colw}{bd}{sdr}  {vrr}"
 
 
-def _display_line(m: dict) -> str:
-    """The `monitor =` line for one monitor's current opts. The vrr mode
-    is emitted as-is (0..3); a panel that reports no VRR support is
+def _display_rule(m: dict) -> dict:
+    """The hl.monitor rule dict for one monitor's current opts. The vrr
+    mode is emitted as-is (0..3); a panel that reports no VRR support is
     forced to 0."""
     o = m["opts"]
     vrr = min(3, max(0, int(o.get("vrr", 0))))
     if hypr_monitor.vrr_supported(m) is False:
         vrr = 0
-    return hypr_monitor.build_line(
+    return hypr_monitor.build_rule(
         m, enabled=o.get("enabled", True), hz=o.get("hz"),
         color=o.get("color", "srgb"), vrr=vrr,
         bitdepth=int(o.get("bd", 10)),
@@ -746,9 +750,9 @@ def _display_draw(stdscr, sh, sw, top, left, bw, bh, title, mon, fields,
 
 def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
     """Edit one monitor's options in the field-box wizard. Returns a log
-    message. Save applies every monitor's line live (hyprctl keyword) and
-    rewrites the generated config file; failures are reported in the log.
-    mons[sel]['opts'] is edited in place."""
+    message. Save applies every monitor's rule live (hyprctl eval,
+    read-back verified) and rewrites the generated Lua module; failures
+    are reported in the log. mons[sel]['opts'] is edited in place."""
     mon = mons[sel]
     multi = len(mons) > 1
     # Fixed box height: the wizard always shows the full field set
@@ -847,16 +851,16 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
     finally:
         stdscr.timeout(100)
 
-    # save: apply every monitor's line live, then persist all lines and
+    # save: apply every monitor's rule live, then persist all rules and
     # the per-monitor state (live first so a config write never outlives
     # a failed apply)
     errs = []
     for m in mons:
-        ok, out = hypr_monitor.apply_line(_display_line(m))
+        ok, out = hypr_monitor.apply_rule(_display_rule(m))
         if not ok:
             errs.append(f"{m['name']}: {out}")
-    okp = hypr_monitor.persist_file(hypr_monitor.DISPLAY_CONF,
-                                    [_display_line(m) for m in mons])
+    okp = hypr_monitor.persist_file(hypr_monitor.DISPLAY_LUA,
+                                    [_display_rule(m) for m in mons])
     saved = hypr_monitor.save_display_state({m["name"]: m["opts"] for m in mons})
     if errs:
         return "[err] " + "; ".join(errs)
