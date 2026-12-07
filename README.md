@@ -21,10 +21,24 @@ control, and a themeable interface.
 
 - Linux with an NVIDIA GPU and a recent driver (NVML)
 - Python 3.10+
-- `pynvml` — the only third-party dependency for the GPU/OC side:
-  ```
-  pip install -r requirements.txt
-  ```
+- NVML Python bindings — the only third-party dependency for the GPU/OC
+  side. The scripts import `pynvml`; the PyPI package providing it is
+  `nvidia-ml-py`.
+  - **Arch / Omarchy** — pacman first: system-wide, no pip, no PEP 668
+    flags:
+    ```
+    sudo pacman -S python-nvidia-ml-py
+    ```
+  - **Other distros** — pip or a venv:
+    ```
+    pip install -r requirements.txt
+    ```
+    (PEP 668 systems — Debian 12+, Ubuntu 23.04+ — refuse a bare
+    `pip install`; use a venv or your distro's documented override.)
+- Install where the consumer sees it: activating the OC and setting the
+  fan run as the TUI's user, and activating needs root — so when the TUI
+  runs under `sudo`, the module must be importable by root's python.
+  A plain `pip install --user` as your regular user is *not* enough.
 - The **Display** section needs Hyprland running (`hyprctl` on PATH). It is
   optional — without it the section stays hidden and everything else works.
 

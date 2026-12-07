@@ -37,7 +37,7 @@ try:
 except ImportError:
     hypr_monitor = None
 
-__version__ = "1.4.1"   # bump in the same commit as the git tag
+__version__ = "1.4.2"   # bump in the same commit as the git tag
 
 # ============================================================
 #  SCRIPTS
