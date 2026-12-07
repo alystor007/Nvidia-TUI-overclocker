@@ -12,6 +12,13 @@ hyprland.lua once:
 
     require("hypr.monitors-gpu-tui")  ->  ~/.config/hypr/monitors-gpu-tui.lua
 
+The display state is a live mirror: every value shown comes from the
+compositor right now, and only fields the user actually edited are
+written (partial rules merge — the compositor changes only listed
+fields, so untouched ones keep their values). The module carries only
+the fields the Omarchy monitor panel doesn't cover (TOOL_OWNED_FIELDS);
+mode/scale/position/enabled are the panel's and are never persisted.
+
 Every apply is verified by reading the live state back: hyprctl exits 0
 even when it rejects a request, and eval answers "ok" even for outputs
 that do not exist — neither is proof of anything.
@@ -36,7 +43,6 @@ HYPR_DIR = os.path.join(_HOME, ".config", "hypr")
 DISPLAY_LUA = os.path.join(HYPR_DIR, "monitors-gpu-tui.lua")
 
 COLOR_MODES = ("srgb", "wide", "hdr")
-CM_VALUES = ("srgb", "wide", "hdr", "hdredid", "auto")
 
 # VRR modes (the hl.monitor `vrr` field — the old `vrr, <N>` token took
 # the same values): -1 = follow global, 0 = off, 1 = on, 2 = fullscreen
@@ -263,6 +269,9 @@ def parse_monitors(data) -> list:
             # panel) currently runs. Carried through so generated lines
             # latch onto it instead of stomping it with a hardcoded 1.
             "scale": _f(m.get("scale"), 1.0),
+            # Live bit depth parsed from currentFormat (None when the
+            # format is unknown — callers fall back to their own default).
+            "bd": bitdepth_from_format(m.get("currentFormat")),
         })
     return mons
 
@@ -287,16 +296,28 @@ def native_mode(m: dict) -> dict:
     return max(m["modes"], key=lambda x: (x["w"], x["h"], x["hz"]))
 
 
-def rates_at_native(m: dict) -> list:
-    """Refresh rates available at the monitor's native resolution,
-    highest first. Falls back to the active rate when the mode list is
-    missing or has no native entry."""
-    nat = native_mode(m)
+def rates_at(m: dict, w: int, h: int) -> list:
+    """Refresh rates available at a given resolution, highest first.
+    Falls back to the active rate when the mode list is missing or has
+    no entry for that resolution."""
     rates = sorted({round(x["hz"], 2) for x in m.get("modes", [])
-                    if x["w"] == nat["w"] and x["h"] == nat["h"]}, reverse=True)
+                    if x["w"] == w and x["h"] == h}, reverse=True)
     if rates:
         return rates
-    return [round(nat["hz"], 2)]
+    return [round(m["active"]["hz"], 2)]
+
+
+def bitdepth_from_format(fmt) -> int | None:
+    """Bit depth from the `currentFormat` string — `monitors -j` has no
+    dedicated field (upstream issue #4971). XRGB8888/XBGR8888 -> 8,
+    ...101010 / ...161616(F) -> 10 (16-bit float maps to the nearest
+    supported depth); None when the format is unknown or absent."""
+    f = str(fmt or "").upper()
+    if "8888" in f:
+        return 8
+    if "101010" in f or "161616" in f:
+        return 10
+    return None
 
 
 def vrr_available_at(m: dict, hz: float) -> bool | None:
@@ -336,57 +357,6 @@ def color_from_eotf(eotf: str) -> str:
     if "wide" in e or "bt2020" in e:
         return "wide"
     return "srgb"
-
-
-def build_rule(m: dict, *, enabled: bool = True, hz: float | None = None,
-               color: str = "srgb", vrr: int | None = 0,
-               bitdepth: int = 10,
-               sdr_brightness: float = 1.0, sdr_saturation: float = 1.0) -> dict:
-    """An hl.monitor({...}) rule dict for one display (Hyprland 0.56+).
-
-    vrr: -1 follow global, 0 off, 1 on, 2 fullscreen only, 3 fullscreen
-    with video/game content type; None = omit. sdrbrightness/
-    sdrsaturation are set only for HDR (no-ops otherwise). bitdepth (8
-    or 10) is set for HDR and wide — both need the link negotiated at
-    the chosen depth; `monitors -j` reports no bit-depth field
-    (currentFormat encodes it; upstream issue #4971), so it is not
-    auto-detected.
-
-    A re-enabled monitor gets an explicit disabled = false: restating
-    mode/position/scale alone leaves an output disabled.
-
-    scale is the monitor's live compositor scale — what the OS (on
-    Omarchy, the monitor panel) currently runs — carried from m['scale'],
-    never hardcoded, so a saved rule never stomps a chosen scale.
-    """
-    rule = {"output": m["name"]}
-    if not enabled:
-        rule["disabled"] = True
-        return rule
-    rule["disabled"] = False
-    nat = native_mode(m)
-    h = _f(hz) if hz else nat["hz"]
-    pos = m.get("position", (0, 0))
-    rule["mode"] = f"{nat['w']}x{nat['h']}@{_hz(h)}"
-    rule["position"] = f"{pos[0]}x{pos[1]}"
-    rule["scale"] = _f(m.get("scale", 1.0), 1.0)
-    if vrr is not None:
-        rule["vrr"] = int(vrr)
-    if color in CM_VALUES and color != "srgb":
-        rule["cm"] = color
-    if color in ("hdr", "wide"):
-        # Both HDR and wide color space need the link negotiated at the
-        # chosen depth (Hyprland warns on wide without 10-bit).
-        bd = int(bitdepth)
-        if bd in (8, 10):
-            rule["bitdepth"] = bd
-    if color == "hdr":
-        b, s = round(float(sdr_brightness), 2), round(float(sdr_saturation), 2)
-        if b != 1.0:
-            rule["sdrbrightness"] = b
-        if s != 1.0:
-            rule["sdrsaturation"] = s
-    return rule
 
 
 def _lua_value(v) -> str:
@@ -531,13 +501,18 @@ def persist_file(path: str, rules: list) -> bool:
 
     `rules` are hl.monitor rule dicts; the file holds one call each.
     Wiring is the user's one-time job: require("hypr.monitors-gpu-tui")
-    in hyprland.lua (the file's header comment says so).
+    in hyprland.lua (the file's header comment says so). Only the fields
+    the Omarchy panel doesn't cover may appear in `rules` — see
+    TOOL_OWNED_FIELDS and parse_module().
     """
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         content = ("-- generated by nvidia-tui-overclocker — do not edit by hand;\n"
                    "-- re-generated every time the display wizard saves.\n"
-                   "-- wire once from hyprland.lua:  require(\"hypr.monitors-gpu-tui\")\n\n")
+                   "-- wire once from hyprland.lua:  require(\"hypr.monitors-gpu-tui\")\n"
+                   "-- holds only what the Omarchy panel doesn't cover (vrr, cm,\n"
+                   "-- bitdepth, sdrbrightness, sdrsaturation); mode/scale/position\n"
+                   "-- stay the panel's and are never written here.\n\n")
         content += "\n".join(rule_to_lua(r) for r in rules) + "\n"
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
@@ -548,25 +523,62 @@ def persist_file(path: str, rules: list) -> bool:
         return False
 
 
-def load_display_state() -> dict:
-    """Last-saved per-monitor display options (wizard defaults)."""
-    try:
-        with open(os.path.join(HYPR_DIR, "gpu-tui-display.json")) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+# Fields the Omarchy monitor panel doesn't cover — the only ones the
+# generated module may carry. Mode/scale/position/rotation/enabled are
+# the panel's: the module never writes them, so a config reload always
+# restores the panel's choices for those.
+TOOL_OWNED_FIELDS = ("vrr", "cm", "bitdepth", "sdrbrightness", "sdrsaturation")
+
+_MODULE_LINE_RE = re.compile(r"^hl\.monitor\(\{(.*)\}\)$")
 
 
-def save_display_state(state: dict) -> bool:
-    path = os.path.join(HYPR_DIR, "gpu-tui-display.json")
+def parse_module(path: str) -> dict:
+    """Read the generated Lua module back into {output: {field: value}}.
+
+    The module is the tool's only persisted state, so a save must carry
+    forward what earlier saves put there for monitors this save didn't
+    touch. Only this tool writes the file, in the exact shape
+    `rule_to_lua` emits (one call per line, keys bare, numbers/bools
+    bare, strings single-quoted); a line that doesn't parse is skipped,
+    and panel-owned fields from legacy full rules are stripped rather
+    than carried — the module never overrides the panel again.
+    """
+    out: dict = {}
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(state, f, indent=2)
-        return True
+        with open(path) as f:
+            lines = f.read().splitlines()
     except OSError:
-        return False
+        return out
+    for line in lines:
+        m = _MODULE_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        rule: dict = {}
+        for item in m.group(1).split(", "):
+            k, sep, v = item.partition("=")
+            if not sep:
+                rule = {}
+                break
+            k, v = k.strip(), v.strip()
+            if len(v) >= 2 and v.startswith("'") and v.endswith("'"):
+                rule[k] = v[1:-1].replace("\\'", "'").replace("\\\\", "\\")
+            elif v == "true":
+                rule[k] = True
+            elif v == "false":
+                rule[k] = False
+            else:
+                try:
+                    rule[k] = int(v) if re.fullmatch(r"-?\d+", v) else float(v)
+                except ValueError:
+                    rule = {}
+                    break
+        name = str(rule.get("output", ""))
+        if not name:
+            continue
+        kept = {k: v for k, v in rule.items() if k in TOOL_OWNED_FIELDS}
+        if kept:
+            out.setdefault(name, {}).update(kept)
+    return out
 
 
 if __name__ == "__main__":

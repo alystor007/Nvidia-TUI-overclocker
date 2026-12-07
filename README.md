@@ -119,40 +119,51 @@ When Hyprland is running, the TUI shows a **Display** section under the ReBAR
 line with one row per connected monitor, e.g.:
 
 ```
-DP-1  2560x1440@165  HDR 10-bit sdr 1.00/1.00  VRR on
-HDMI-A-1  1920x1080@60  sRGB  VRR off
+DP-2  3440x1440@99.98  sRGB  VRR idle
 ```
 
 The section talks to your compositor session directly via `hyprctl`, so it
 **needs no sudo** — it stays editable even when the rest of the TUI is in
 read-only mode.
 
-Highlight a monitor and press `e` to open the edit wizard: move fields with
-`↑↓`, adjust the active field with `←→`, and save with `Enter`. Fields per
-monitor:
+**The section is a live mirror.** Every value — resolution, refresh rate,
+color mode, bit depth, SDR values — is the compositor's current state,
+re-read every 15 s. Change something in the Omarchy monitor panel (or
+anywhere else) and it shows up here on the next refresh.
 
-- **Refresh** — one of the rates at the monitor's native resolution
-- **VRR** — `off` / `on` / `fullscreen only` / `fullscreen with video or game`
+Highlight a monitor and press `e` to open the edit wizard: move fields with
+`↑↓`, adjust the active field with `←→`, and save with `Enter`. Fields seed
+from the live values, and a save writes **only the fields you actually
+adjusted**. Per monitor:
+
+- **Refresh** — one of the rates at the current resolution
+- **VRR** — `off` / `on` / `fullscreen only` / `fullscreen with video or game`.
+  Until you touch it the field shows the live engagement (`on`/`idle`):
+  hyprctl reports whether VRR is engaged right now, not the configured
+  mode — and an untouched VRR is never written.
 - **Color** — `srgb` / `wide` / `hdr`
-- **Bit depth** — e.g. `10-bit` (HDR/wide only)
+- **Bit depth** — e.g. `10-bit` (HDR/wide only; entering HDR/wide bumps
+  it to 10-bit, the link depth those modes want)
 - **SDR brightness** / **SDR saturation** (HDR only)
 - **Enabled** — disable a monitor (shown only with 2+ monitors)
 
-Changes apply live through `hyprctl eval` (Hyprland 0.56+; the old
-`hyprctl keyword monitor` was removed with the hyprlang parser) and are
-verified by reading the live state back — never by exit codes, which lie
-on this API family. They are also written to a generated Lua module,
-`~/.config/hypr/monitors-gpu-tui.lua`. You wire it in once by adding
+**Who owns what.** The Omarchy monitor panel owns mode, scale, position
+and enabled: editing those in the wizard applies them live but the tool
+never persists them — a `hyprctl reload` always restores the panel's
+choices. The tool owns VRR, color, bit depth and SDR values (what the
+panel doesn't cover): edits to those are also written to the generated
+Lua module `~/.config/hypr/monitors-gpu-tui.lua` so they survive a
+reload, and a later save that doesn't touch a monitor carries its
+module rules forward. Wiring is your one-time job: add
 `require("hypr.monitors-gpu-tui")` to your `hyprland.lua` — the tool
-never edits that file itself. Runtime changes are volatile: a
-`hyprctl reload` reverts to what the config says, which is what the
-generated module is for.
+never edits that file itself. Until wired, live apply works; the module
+just sits inert.
 
-The tool latches onto the system instead of fighting it: scale and
-position come from whatever the compositor (on Omarchy, the monitor
-panel) currently runs, and the panel is never overridden or disabled.
-Change something in the panel and re-save in the TUI to refresh the
-generated module.
+Saving applies partial `hl.monitor` rules via `hyprctl eval` (Hyprland
+0.56+; the old `hyprctl keyword monitor` was removed with the hyprlang
+parser) — the compositor changes only the listed fields — and verifies
+by reading the live state back, never by exit codes, which lie on this
+API family. A save where nothing was adjusted applies nothing.
 
 ## Fan control
 

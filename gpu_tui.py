@@ -37,7 +37,7 @@ try:
 except ImportError:
     hypr_monitor = None
 
-__version__ = "1.3.0"   # bump in the same commit as the git tag
+__version__ = "1.4.0"   # bump in the same commit as the git tag
 
 # ============================================================
 #  SCRIPTS
@@ -533,33 +533,35 @@ def _display_ok() -> bool:
 def _display_init():
     """(rows, selected) for the Display section: ([], 0) when no
     supported Hyprland (0.56+) is running, else one row per monitor
-    (disabled ones included)."""
+    (disabled ones included). The options seed from the live state —
+    there is no saved state to load; the wizard edits what's running."""
     if not _display_ok():
         return [], 0
     mons = hypr_monitor.get_monitors()
     if not mons:
         return [], 0
-    state = hypr_monitor.load_display_state()
     for m in mons:
-        m["opts"] = state.get(m["name"]) or _display_default(m)
+        m["opts"] = _display_default(m)
+        m["dirty"] = set()
     return mons, 0
 
 
 def _display_default(m: dict) -> dict:
-    """Wizard defaults from the live state: native res, the current color
-    mode, the current VRR mode (off when the panel reports no VRR
-    support), current SDR values, and the monitor enabled."""
-    nat = hypr_monitor.native_mode(m)
-    hz = round(nat["hz"], 2)
-    # hyprctl's per-monitor vrr flag is live state, not config (it reads
-    # false unless VRR is actively engaged), so it can't seed the
-    # default — enable VRR (mode 1) unless the panel explicitly reports
-    # no support.
-    vrr = 0 if hypr_monitor.vrr_supported(m) is False else 1
-    return {"hz": hz,
+    """Wizard seed = live state, every observable field: the active mode
+    (resolution + rate), color from the live preset, bit depth parsed
+    from currentFormat (10 when the format is unknown), SDR values,
+    and the monitor enabled.
+
+    VRR is the exception: hyprctl reports only the live engagement, not
+    the configured mode, so it seeds None = "untouched" — the field
+    shows the engagement state, and a concrete value exists only once
+    the user adjusts it. Untouched means VRR is never written."""
+    a = m["active"]
+    bd = m.get("bd")
+    return {"hz": round(a["hz"], 2),
             "color": hypr_monitor.color_from_eotf(m.get("eotf", "")),
-            "vrr": vrr,
-            "bd": 10,
+            "vrr": None,
+            "bd": bd if bd in (8, 10) else 10,
             "sdr_b": round(float(m.get("sdr_brightness", 1.0)), 2),
             "sdr_s": round(float(m.get("sdr_saturation", 1.0)), 2),
             "enabled": bool(m.get("enabled", True))}
@@ -567,15 +569,26 @@ def _display_default(m: dict) -> dict:
 
 def _display_refresh(state, selected, now) -> tuple[list, int]:
     """Re-query hyprctl; keep the selected monitor by name (a hotplug
-    re-indexes the list) and carry the edited opts forward by name."""
+    re-indexes the list). Untouched fields re-seed from the live state
+    on every refresh — a rate or scale changed in the Omarchy panel
+    shows up here within one cycle — while fields the user edited stay
+    as edited (carried forward by name, dirty set included)."""
     if not _display_ok():
         return [], 0
     mons = hypr_monitor.get_monitors()
     if not mons:
         return [], 0
-    old = {m["name"]: m.get("opts") for m in state}
+    old = {m["name"]: (m.get("opts"), m.get("dirty")) for m in state}
     for m in mons:
-        m["opts"] = old.get(m["name"]) or _display_default(m)
+        prev = old.get(m["name"])
+        fresh = _display_default(m)
+        if prev and prev[0]:
+            dirty = set(prev[1] or ())
+            opts = dict(fresh)
+            opts.update({k: prev[0][k] for k in dirty if k in prev[0]})
+        else:
+            dirty, opts = set(), fresh
+        m["opts"], m["dirty"] = opts, dirty
     sel_name = state[selected]["name"] if 0 <= selected < len(state) else None
     selected = 0
     for i, m in enumerate(mons):
@@ -587,7 +600,12 @@ def _display_refresh(state, selected, now) -> tuple[list, int]:
 
 def _display_summary(m: dict) -> str:
     """Compact per-monitor row: name  WxH@HZ  [HDR|wide|sRGB][10-bit]
-    [sdr b/s]  [VRR <mode>]  (off)."""
+    [sdr b/s]  [VRR <mode>|on|idle]  (off).
+
+    Resolution, rate, color, SDR values and enabled are the live state
+    (the seed); the VRR segment shows the pending config value once the
+    field is edited, and the live engagement otherwise — hyprctl reports
+    no configured VRR mode, only whether it's engaged right now."""
     o = m["opts"]
     if not o.get("enabled", True):
         return f"{m['name']}  off"
@@ -599,23 +617,107 @@ def _display_summary(m: dict) -> str:
     sdr = ""
     if col == "hdr":
         sdr = f" sdr {o.get('sdr_b', 1.0):.2f}/{o.get('sdr_s', 1.0):.2f}"
-    vrr = "VRR " + hypr_monitor.VRR_SHORT[min(3, max(0, int(o.get("vrr", 0))))]
+    if "vrr" in m.get("dirty", ()) and o.get("vrr") is not None:
+        vrr = "VRR " + hypr_monitor.VRR_SHORT[min(3, max(0, int(o["vrr"])))]
+    elif m.get("vrr"):
+        vrr = "VRR on"
+    else:
+        vrr = "VRR idle"
     return f"{m['name']}  {a['w']}x{a['h']}@{hypr_monitor._hz(hz)}  {colw}{bd}{sdr}  {vrr}"
 
 
 def _display_rule(m: dict) -> dict:
-    """The hl.monitor rule dict for one monitor's current opts. The vrr
-    mode is emitted as-is (0..3); a panel that reports no VRR support is
-    forced to 0."""
+    """The live-apply rule for one monitor: output + only the fields
+    the user actually edited this session.
+
+    Partial rules merge — the compositor changes only the listed fields,
+    so untouched ones keep their current values. That is how the tool
+    stays out of the Omarchy panel's way: mode/scale/position are the
+    panel's, and mode appears here only because the user edited the
+    rate — a live change that is never persisted.
+
+    A re-enabled monitor needs an explicit disabled = false: a rule that
+    merely omits the disable leaves the output disabled."""
     o = m["opts"]
-    vrr = min(3, max(0, int(o.get("vrr", 0))))
-    if hypr_monitor.vrr_supported(m) is False:
-        vrr = 0
-    return hypr_monitor.build_rule(
-        m, enabled=o.get("enabled", True), hz=o.get("hz"),
-        color=o.get("color", "srgb"), vrr=vrr,
-        bitdepth=int(o.get("bd", 10)),
-        sdr_brightness=o.get("sdr_b", 1.0), sdr_saturation=o.get("sdr_s", 1.0))
+    dirty = m.get("dirty", set())
+    rule = {"output": m["name"]}
+    if "enabled" in dirty:
+        if not o.get("enabled", True):
+            rule["disabled"] = True
+            return rule
+        rule["disabled"] = False
+    if "hz" in dirty:
+        a = m["active"]
+        rule["mode"] = f"{a['w']}x{a['h']}@{hypr_monitor._hz(o['hz'])}"
+    if "vrr" in dirty and o.get("vrr") is not None:
+        rule["vrr"] = int(o["vrr"])
+    col = o.get("color", "srgb")
+    if "color" in dirty:
+        rule["cm"] = col            # explicit, srgb included
+        if col in ("hdr", "wide"):
+            rule["bitdepth"] = int(o.get("bd", 10))
+    elif "bd" in dirty and col in ("hdr", "wide"):
+        rule["bitdepth"] = int(o.get("bd", 10))
+    if "sdr_b" in dirty:
+        rule["sdrbrightness"] = float(o.get("sdr_b", 1.0))
+    if "sdr_s" in dirty:
+        rule["sdrsaturation"] = float(o.get("sdr_s", 1.0))
+    return rule
+
+
+def _tool_owned_fields(m: dict) -> dict:
+    """The edited fields the generated module may carry — the ones the
+    Omarchy panel doesn't cover (vrr, cm, bitdepth, sdr values). Empty
+    when every edit is panel-owned (rate, enabled): those are live-only."""
+    o = m["opts"]
+    dirty = m.get("dirty", set())
+    out = {}
+    if "vrr" in dirty and o.get("vrr") is not None:
+        out["vrr"] = int(o["vrr"])
+    col = o.get("color", "srgb")
+    if "color" in dirty:
+        out["cm"] = col
+        if col in ("hdr", "wide"):
+            out["bitdepth"] = int(o.get("bd", 10))
+    elif "bd" in dirty and col in ("hdr", "wide"):
+        out["bitdepth"] = int(o.get("bd", 10))
+    if "sdr_b" in dirty:
+        out["sdrbrightness"] = float(o.get("sdr_b", 1.0))
+    if "sdr_s" in dirty:
+        out["sdrsaturation"] = float(o.get("sdr_s", 1.0))
+    return out
+
+
+def _persist_rules(applied: list) -> list:
+    """The generated module's rule list: what the module already holds
+    (carried forward via parse_module for monitors this save didn't
+    touch), with the applied monitors' tool-owned fields merged on top.
+    Panel-owned fields never enter the module."""
+    merged = hypr_monitor.parse_module(hypr_monitor.DISPLAY_LUA)
+    for m in applied:
+        fields = _tool_owned_fields(m)
+        if fields:
+            merged.setdefault(m["name"], {}).update(fields)
+    return [{"output": name, **fields} for name, fields in merged.items()]
+
+
+def _save_note(applied: list) -> str:
+    """One compact line stating what each applied monitor got and who
+    owns it across a reload: tool-owned fields persist, panel-owned
+    ones (rate, enabled) are live-only."""
+    parts = []
+    for m in applied:
+        dirty = m.get("dirty", set())
+        tool = sorted(dirty & {"vrr", "color", "bd", "sdr_b", "sdr_s"})
+        live = sorted(dirty - set(tool))
+        seg = []
+        if tool:
+            seg.append(",".join(tool) + " persisted")
+        if live:
+            seg.append(",".join(live) + " live only (panel-owned)")
+        if seg:
+            parts.append(f"{m['name']}: " + "; ".join(seg))
+    return "  ".join(parts)
 
 
 # --- display wizard (port of the jumpstart field-box wizard) ---
@@ -667,7 +769,12 @@ def _display_field_value(mon: dict, key: str) -> str:
             txt += "*"
         return txt
     if key == "vrr":
-        return hypr_monitor.VRR_SHORT[min(3, max(0, int(o.get("vrr", 0))))]
+        if o.get("vrr") is None:
+            # Untouched: hyprctl reports no configured VRR mode, only
+            # the live engagement — show what's observable. The first
+            # adjustment commits to a concrete config value.
+            return "on" if mon.get("vrr") else "idle"
+        return hypr_monitor.VRR_SHORT[min(3, max(0, int(o["vrr"])))]
     if key == "color":
         return o.get("color", "srgb")
     if key == "bd":
@@ -681,9 +788,13 @@ def _display_field_value(mon: dict, key: str) -> str:
 
 def _display_error(mon: dict) -> str:
     """Error line: the selected rate lacks VRR while a VRR mode is
-    requested, or the panel reports no VRR support at all."""
+    requested, or the panel reports no VRR support at all. Untouched
+    VRR (None) requests nothing — no error possible."""
     o = mon["opts"]
-    vrr = min(3, max(0, int(o.get("vrr", 0))))
+    vrr = o.get("vrr")
+    if vrr is None:
+        return ""
+    vrr = min(3, max(0, int(vrr)))
     if vrr > 0 and hypr_monitor.vrr_supported(mon) is False:
         return "this monitor reports no VRR support"
     if vrr > 0 and hypr_monitor.vrr_available_at(mon, o.get("hz", 0)) is False:
@@ -750,9 +861,11 @@ def _display_draw(stdscr, sh, sw, top, left, bw, bh, title, mon, fields,
 
 def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
     """Edit one monitor's options in the field-box wizard. Returns a log
-    message. Save applies every monitor's rule live (hyprctl eval,
-    read-back verified) and rewrites the generated Lua module; failures
-    are reported in the log. mons[sel]['opts'] is edited in place."""
+    message. Save applies each monitor's edited fields live (partial
+    hl.monitor rules, read-back verified) and persists the tool-owned
+    ones to the generated Lua module; panel-owned fields (rate, enabled)
+    are live-only. An untouched save changes nothing. Failures are
+    reported in the log. mons[sel]['opts'] is edited in place."""
     mon = mons[sel]
     multi = len(mons) > 1
     # Fixed box height: the wizard always shows the full field set
@@ -762,24 +875,42 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
     i = 0
 
     def adjust(key, up: bool) -> bool:
-        """Nudge the field one step; True when the value moved."""
+        """Nudge the field one step; True when the value moved. A move
+        marks the field dirty — dirty fields are the only ones a save
+        writes, so the seed (live state) passes through untouched saves
+        and edited fields are the tool's explicit intent."""
         o = mon["opts"]
+
+        def moved(k):
+            mon.setdefault("dirty", set()).add(k)
+
         if key == "hz":
-            rates = hypr_monitor.rates_at_native(mon)   # highest first
+            a = mon["active"]
+            rates = hypr_monitor.rates_at(mon, a["w"], a["h"])   # highest first
             if len(rates) <= 1:
                 return False
             j = min(range(len(rates)), key=lambda k: abs(rates[k] - o.get("hz", 0)))
             j = j - 1 if up else j + 1
             if 0 <= j < len(rates) and rates[j] != o.get("hz"):
                 o["hz"] = rates[j]
+                moved(key)
                 return True
             return False
         if key == "vrr":
-            v = min(3, max(0, int(o.get("vrr", 0))))
-            o["vrr"] = (v + 1) % 4 if up else (v - 1) % 4
+            v = o.get("vrr")
+            if v is None:
+                # From "untouched" (engagement only — the configured
+                # mode isn't observable): the first press commits to a
+                # concrete value, up -> on, down -> off; then it cycles.
+                o["vrr"] = 1 if up else 0
+            else:
+                v = min(3, max(0, int(v)))
+                o["vrr"] = (v + 1) % 4 if up else (v - 1) % 4
+            moved(key)
             return True
         if key == "enabled":
             o[key] = bool(up)
+            moved(key)
             return True
         if key == "color":
             modes = hypr_monitor.COLOR_MODES
@@ -787,13 +918,23 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
             if cur not in modes:
                 cur = "srgb"
             o["color"] = modes[(modes.index(cur) + (1 if up else -1)) % len(modes)]
+            moved(key)
+            if o["color"] in ("hdr", "wide") and "bd" not in mon.get("dirty", ()):
+                # HDR/wide needs the link negotiated at 10-bit (Hyprland
+                # warns on wide@8). Commit the depth change visibly —
+                # the Bit depth field is only adjustable in these modes
+                # anyway, and it travels with the color edit on save.
+                o["bd"] = 10
+                moved("bd")
             return True
         if key == "bd":
             o["bd"] = 8 if int(o.get("bd", 10)) == 10 else 10
+            moved(key)
             return True
         # sdr_b / sdr_s: step 0.05, clamped
         v = o.get(key, 1.0) + (0.05 if up else -0.05)
         o[key] = round(min(3.0, max(0.1, v)), 2)
+        moved(key)
         return True
 
     stdscr.timeout(-1)
@@ -851,21 +992,33 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
     finally:
         stdscr.timeout(100)
 
-    # save: apply every monitor's rule live, then persist all rules and
-    # the per-monitor state (live first so a config write never outlives
-    # a failed apply)
+    # save: apply each monitor's edited fields live (partial rules —
+    # only what the user touched; live first so a config write never
+    # outlives a failed apply), then persist the tool-owned fields of
+    # the monitors whose apply succeeded. A monitor with no edits is
+    # not applied at all — an untouched save changes nothing.
     errs = []
+    applied = []
     for m in mons:
-        ok, out = hypr_monitor.apply_rule(_display_rule(m))
-        if not ok:
+        rule = _display_rule(m)
+        if len(rule) <= 1:
+            continue    # nothing edited on this monitor
+        ok, out = hypr_monitor.apply_rule(rule)
+        if ok:
+            applied.append(m)
+        else:
             errs.append(f"{m['name']}: {out}")
-    okp = hypr_monitor.persist_file(hypr_monitor.DISPLAY_LUA,
-                                    [_display_rule(m) for m in mons])
-    saved = hypr_monitor.save_display_state({m["name"]: m["opts"] for m in mons})
     if errs:
         return "[err] " + "; ".join(errs)
-    msg = f"[display] saved ({len(mons)} monitor{'' if len(mons) == 1 else 's'})"
-    if not (okp and saved):
+    if not applied:
+        return "[display] no changes — nothing applied"
+    okp = hypr_monitor.persist_file(hypr_monitor.DISPLAY_LUA,
+                                    _persist_rules(applied))
+    msg = f"[display] saved ({len(applied)} monitor{'' if len(applied) == 1 else 's'})"
+    note = _save_note(applied)
+    if note:
+        msg += "  " + note
+    if not okp:
         msg += "  [warn] config not saved"
     return msg
 
