@@ -37,7 +37,7 @@ try:
 except ImportError:
     hypr_monitor = None
 
-__version__ = "1.4.0"   # bump in the same commit as the git tag
+__version__ = "1.4.1"   # bump in the same commit as the git tag
 
 # ============================================================
 #  SCRIPTS
@@ -1020,6 +1020,11 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
         msg += "  " + note
     if not okp:
         msg += "  [warn] config not saved"
+    elif any(_tool_owned_fields(m) for m in applied) \
+            and hypr_monitor.wiring_status() == "unwired":
+        # Tool-owned fields were written to the module, but nothing
+        # loads it — "persisted" would be a lie without this note.
+        msg += "  [warn] module not wired — persistence inactive"
     return msg
 
 
@@ -1096,6 +1101,12 @@ def main(stdscr):
     display_wizard_open = False
     display_state, display_sel = _display_init()
     display_at = 0.0
+    # Persistence wiring check: module exists but hyprland.lua doesn't
+    # require it -> the tool's persisted settings would silently fail to
+    # survive a reload. Re-checked with the 15s display refresh, so
+    # wiring (or unwiring) mid-session shows up within one cycle.
+    display_wiring = (hypr_monitor.wiring_status()
+                      if display_state and hypr_monitor else None)
 
     # Flicker-free rendering: each frame is drawn into stdscr's virtual
     # buffer (erase + redraw); refresh() diffs it against the physical
@@ -1120,6 +1131,7 @@ def main(stdscr):
         if display_state and now - display_at >= DISPLAY_MS / 1000:
             display_state, display_sel = _display_refresh(
                 display_state, display_sel, now)
+            display_wiring = hypr_monitor.wiring_status()
             display_at = now
 
         status_word = "ACTIVE" if active else "INACTIVE"
@@ -1266,6 +1278,20 @@ def main(stdscr):
                 stdscr.addnstr(row, PAD + 2, _display_summary(m), sw,
                                curses.color_pair(1) if cur else curses.color_pair(4))
                 disp_extra += 1
+            if display_wiring == "unwired":
+                # Module exists but hyprland.lua doesn't require it —
+                # persisted settings would silently fail to load. The
+                # instruction lives here (and the README), not in a
+                # scrolling log line.
+                row = oc_row + 1 + rebar_extra + disp_extra
+                if row < sh:
+                    stdscr.addnstr(row, PAD + 2,
+                                   '[display] not wired — add '
+                                   'require("hypr.monitors-gpu-tui") to '
+                                   '~/.config/hypr/hyprland.lua '
+                                   '(persistence inactive)', sw,
+                                   curses.color_pair(2) | curses.A_BOLD)
+                    disp_extra += 1
 
         # --- read-only notice (non-root): explain the mode at startup ---
         if read_only:

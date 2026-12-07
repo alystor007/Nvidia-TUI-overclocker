@@ -155,9 +155,23 @@ panel doesn't cover): edits to those are also written to the generated
 Lua module `~/.config/hypr/monitors-gpu-tui.lua` so they survive a
 reload, and a later save that doesn't touch a monitor carries its
 module rules forward. Wiring is your one-time job: add
-`require("hypr.monitors-gpu-tui")` to your `hyprland.lua` — the tool
-never edits that file itself. Until wired, live apply works; the module
-just sits inert.
+`require("hypr.monitors-gpu-tui")` to your `~/.config/hypr/hyprland.lua`
+(bottom of the file, under "Add any other personal Hyprland
+configuration below") — the tool never edits that file itself. Save
+*before* wiring: the module file is created by the first save carrying
+tool-owned fields, and the require line must point at a file that
+exists. Until wired, live apply works; the module just sits inert.
+
+The TUI checks the wiring at startup and every 15s: if the module
+exists but the line is missing, the Display section shows the
+instruction — without that check the failure is silent (everything
+looks saved; a reboot quietly drops your color/depth/VRR choices).
+Omarchy updates don't take the line away: package updates improve the
+system defaults without rewriting your `~/.config/hypr` files, and the
+handful of migrations that touch hyprland.lua are surgical one-time
+edits that never target user require lines. If you ever replace the
+file wholesale (dotfiles sync, reinstall), the check flags the missing
+line again.
 
 Saving applies partial `hl.monitor` rules via `hyprctl eval` (Hyprland
 0.56+; the old `hyprctl keyword monitor` was removed with the hyprlang

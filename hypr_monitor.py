@@ -581,6 +581,40 @@ def parse_module(path: str) -> dict:
     return out
 
 
+# The one-time wiring line: require("hypr.monitors-gpu-tui") in
+# hyprland.lua (bootstrap puts ~/.config on package.path, so the
+# module resolves from there). The tool never edits hyprland.lua — it
+# only verifies the line is present.
+_WIRE_RE = re.compile(r"""require\s*\(\s*["']hypr\.monitors-gpu-tui["']\s*\)""")
+
+
+def hyprland_lua_path() -> str:
+    return os.path.join(HYPR_DIR, "hyprland.lua")
+
+
+def wiring_status() -> str:
+    """'wired' | 'unwired' | 'no-module' — is the generated module
+    actually loaded at config load?
+
+    'no-module': nothing persisted yet (the module is created by the
+    first save carrying tool-owned fields) — nothing to wire.
+    'unwired': the module exists but hyprland.lua does not require it
+    (a commented-out line does not count) — the tool's persisted
+    settings would silently fail to survive a reload. Callers should
+    surface the instruction; this failure is otherwise invisible.
+    """
+    if not os.path.exists(DISPLAY_LUA):
+        return "no-module"
+    try:
+        with open(hyprland_lua_path()) as f:
+            for line in f:
+                if _WIRE_RE.search(line.split("--", 1)[0]):
+                    return "wired"
+    except OSError:
+        pass
+    return "unwired"
+
+
 if __name__ == "__main__":
     # Probe: dump the parsed state (run this on the real machine first —
     # the sandbox has no hyprctl, so field names are verified here).
