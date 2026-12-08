@@ -3,7 +3,7 @@
 # Omarchy bar widget. Emits exactly one '|'-separated line on stdout:
 #
 #   name|temp|util_gpu|util_mem|fan|power|power_limit|clock_gfx|
-#   clock_mem|mem_used|mem_total|applied|selected|tui_path
+#   clock_mem|mem_used|mem_total|driver|applied|selected|tui_path
 #
 # Sources (all read-only — this script never writes anything):
 #   nvidia-smi -i 0                    live GPU stats, unprivileged
@@ -16,7 +16,7 @@
 # If nvidia-smi fails, the ten stat fields come back empty and the widget
 # degrades to profile-state-only display.
 
-FIELDS="name,temperature.gpu,utilization.gpu,utilization.memory,fan.speed,power.draw,power.limit,clocks.current.graphics,clocks.current.memory,memory.used,memory.total"
+FIELDS="name,temperature.gpu,utilization.gpu,utilization.memory,fan.speed,power.draw,power.limit,clocks.current.graphics,clocks.current.memory,memory.used,memory.total,driver_version"
 
 stats=$(nvidia-smi -i 0 --query-gpu="$FIELDS" --format=csv,noheader,nounits 2>/dev/null | head -1)
 
@@ -46,7 +46,7 @@ fi
 if [ -n "$stats" ]; then
     stat_fields=$(printf '%s' "$stats" | sed 's/, */|/g')
 else
-    stat_fields="||||||||||"
+    stat_fields="|||||||||||"
 fi
 
 printf '%s|%s|%s|%s\n' "$stat_fields" "$applied" "$selected" "$tui_path"

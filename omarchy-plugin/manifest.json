@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "alystor.gpu-oc-status",
   "name": "GPU OC Status",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "author": "alystor",
   "description": "Viewer companion for the Nvidia TUI Overclocker: icon-only bar state, live GPU stats card with the TUI handoff, quit from the right-click menu. The TUI stays the only writer.",
   "kinds": ["bar-widget"],

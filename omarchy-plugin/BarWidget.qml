@@ -24,7 +24,7 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   // Keep in sync with manifest.json's version.
-  readonly property string pluginVersion: "0.2.1"
+  readonly property string pluginVersion: "0.3.0"
 
   // Nerd Font md- glyphs: chip = idle, fire = OC applied,
   // thermometer_alert = thermal warn.
@@ -53,6 +53,7 @@ BarWidget {
   property string appliedProfile: ""
   property string selectedProfile: ""
   property string tuiScript: ""
+  property string driverVersion: ""
 
   // --- Popups: mutually exclusive. Both cards carry owner: root, so an
   // outside-click dismissal routes through PopupCard.close() -> root.close()
@@ -96,6 +97,18 @@ BarWidget {
     return strings.t("stats.ocNone")
   }
 
+  // Header: model without the vendor prefix (fits the card unclipped),
+  // vendor + driver on the dim line below.
+  readonly property string gpuVendor: gpuName.startsWith("NVIDIA GeForce ") ? "NVIDIA GeForce" : ""
+  readonly property string gpuModel: gpuVendor !== "" ? gpuName.slice(15) : gpuName
+  readonly property string gpuSubLine: {
+    if (!hasStats) return ""
+    var parts = []
+    if (gpuVendor !== "") parts.push(gpuVendor)
+    if (driverVersion !== "") parts.push(strings.t("stats.driver").arg(driverVersion))
+    return parts.join("  ·  ")
+  }
+
   // Icon-only label: the glyph alone carries the state, plain color.
   readonly property string barLabelText: {
     if (!hasStats) return glyphChip
@@ -111,7 +124,7 @@ BarWidget {
     var line = String(text || "").trim()
     if (!line) return
     var f = line.split("|")
-    if (f.length < 14) return
+    if (f.length < 15) return
     gpuName = sanitizeName(f[0])
     gpuTemp = parseFloat(f[1])
     gpuUtil = parseFloat(f[2])
@@ -123,9 +136,10 @@ BarWidget {
     gpuClockMem = parseFloat(f[8])
     gpuMemUsed = parseFloat(f[9])
     gpuMemTotal = parseFloat(f[10])
-    appliedProfile = sanitizeName(f[11])
-    selectedProfile = sanitizeName(f[12])
-    tuiScript = f[13]
+    driverVersion = sanitizeName(f[11])
+    appliedProfile = sanitizeName(f[12])
+    selectedProfile = sanitizeName(f[13])
+    tuiScript = f[14]
     hasStats = true
   }
 
@@ -169,7 +183,6 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: root.barLabelText
-    tooltipText: strings.t("tooltip")
     // Plain foreground like the other bar widgets. The thermal warn is
     // the one exception: the glyph goes red at warnTempC and above.
     foreground: root.thermalWarn ? "#e05555"
@@ -186,16 +199,27 @@ BarWidget {
     }
   }
 
-  // One row of a stats card: dimmed label on the left, value on the right.
+  // One row of a stats card: glyph, dimmed label, value.
   component StatRow: Row {
+    required property string glyph
     required property string label
     required property string value
-    spacing: Style.space(12)
+    spacing: Style.space(10)
 
     Text {
       textFormat: Text.PlainText
+      text: parent.glyph
+      width: Style.space(18)
+      horizontalAlignment: Text.AlignHCenter
+      color: Commons.Color.popups.text
+      opacity: 0.7
+      font.family: Style.font.family
+      font.pixelSize: Style.font.body
+    }
+    Text {
+      textFormat: Text.PlainText
       text: parent.label
-      width: Style.space(84)
+      width: Style.space(72)
       color: Commons.Color.popups.text
       opacity: 0.7
       font.family: Style.font.family
@@ -223,16 +247,60 @@ BarWidget {
     Column {
       id: statsColumn
       width: parent.width
-      spacing: Style.space(6)
+      spacing: Style.space(8)
 
-      Text {
-        textFormat: Text.PlainText
-        text: strings.t("stats.title")
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.subtitle
-        font.bold: true
+      // Header: chip tile + model name + vendor/driver line — the media
+      // card's pattern: anchor tile, stepped type, elided long text.
+      Row {
+        width: parent.width
+        spacing: Style.space(10)
+
+        BorderSurface {
+          width: Style.space(56)
+          height: Style.space(56)
+          radius: Style.spacing.labelGap
+          color: Style.normalFillFor(root.bar ? root.bar.foreground : Commons.Color.foreground, Commons.Color.accent)
+          borderSpec: Border.controlSpec("normal", root.bar ? root.bar.foreground : Commons.Color.foreground, Commons.Color.accent)
+
+          Text {
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            text: root.glyphChip
+            color: root.bar ? root.bar.foreground : Commons.Color.foreground
+            font.family: Style.font.family
+            font.pixelSize: Style.font.iconLarge
+          }
+        }
+
+        Column {
+          width: parent.width - Style.space(66)
+          spacing: Style.space(2)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.hasStats ? root.gpuModel : "—"
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            elide: Text.ElideRight
+            width: parent.width
+          }
+          Text {
+            visible: text !== ""
+            textFormat: Text.PlainText
+            text: root.gpuSubLine
+            color: Commons.Color.popups.text
+            opacity: 0.7
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            elide: Text.ElideRight
+            width: parent.width
+          }
+        }
       }
+
+      PanelSeparator { foreground: root.bar ? root.bar.foreground : Commons.Color.foreground }
 
       Text {
         visible: !root.hasStats
@@ -243,30 +311,36 @@ BarWidget {
         font.pixelSize: Style.font.body
       }
 
-      StatRow { visible: root.hasStats; label: strings.t("stats.gpu"); value: root.gpuName }
-      StatRow { visible: root.hasStats; label: strings.t("stats.temp"); value: root.fmt(root.gpuTemp, 0) + "°C" }
-      StatRow { visible: root.hasStats; label: strings.t("stats.fan"); value: root.fmt(root.gpuFan, 0) + "%" }
+      StatRow { visible: root.hasStats; glyph: "󰔏"; label: strings.t("stats.temp"); value: root.fmt(root.gpuTemp, 0) + "°C" }
+      StatRow { visible: root.hasStats; glyph: "󰈐"; label: strings.t("stats.fan"); value: root.fmt(root.gpuFan, 0) + "%" }
       StatRow {
         visible: root.hasStats
+        glyph: "󰓅"
         label: strings.t("stats.load")
         value: strings.t("stats.loadValue").arg(root.fmt(root.gpuUtil, 0)).arg(root.fmt(root.gpuMemUtil, 0))
       }
       StatRow {
         visible: root.hasStats
+        glyph: "󰥔"
         label: strings.t("stats.clocks")
         value: strings.t("stats.clocksValue").arg(root.fmt(root.gpuClockGfx, 0)).arg(root.fmt(root.gpuClockMem, 0))
       }
       StatRow {
         visible: root.hasStats
+        glyph: "󰐥"
         label: strings.t("stats.power")
         value: strings.t("stats.powerValue").arg(root.fmt(root.gpuPower, 1)).arg(root.fmt(root.gpuPowerLimit, 0))
       }
       StatRow {
         visible: root.hasStats
+        glyph: "󰍛"
         label: strings.t("stats.memory")
         value: strings.t("stats.memoryValue").arg(root.fmt(root.gpuMemUsed, 0)).arg(root.fmt(root.gpuMemTotal, 0))
       }
-      StatRow { label: strings.t("stats.oc"); value: root.ocStateText }
+
+      PanelSeparator { foreground: root.bar ? root.bar.foreground : Commons.Color.foreground }
+
+      StatRow { glyph: "󰈸"; label: strings.t("stats.oc"); value: root.ocStateText }
 
       PopupMenuRow {
         visible: root.tuiScript !== ""
