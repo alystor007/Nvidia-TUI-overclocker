@@ -16,6 +16,7 @@ control, and a themeable interface.
 | `fan_control.py` | Reads/sets the GPU fan speed (drives the TUI's `f` key). |
 | `rebar_check.py` | Checks whether Resizable BAR (ReBAR) is active; also shown in the TUI. |
 | `hypr_monitor.py` | Hyprland display state — drives the Display section (stdlib only, no pynvml). |
+| `omarchy-plugin/` | Omarchy bar widget companion — viewer-only mirror of GPU and OC state (see *Bar widget*). |
 
 ## Requirements
 
@@ -106,6 +107,42 @@ file the OC scripts read:
 A theme file (`~/.config/gpu-tui/theme`) stores the last-used color theme.
 While an OC is applied, the active profile name is written to
 `/tmp/gpu_oc_active` (removed on reset) so other tools can detect the state.
+
+## Bar widget (Omarchy shell)
+
+A viewer companion for the TUI, written in QML for Quickshell — the plugin
+system of the Omarchy shell (`omarchy-plugin/`). It never writes and never
+escalates privileges: the TUI stays the only doer. It reads the same state
+the Profiles section describes — `profiles.json` and `/tmp/gpu_oc_active` —
+plus live `nvidia-smi` stats.
+
+![GPU OC Status card](gpu-oc-card.png)
+
+The bar label is icon-only: a chip when idle, a flame when an OC profile is
+applied, a thermometer in red at 83°C and above. Left click opens the
+stats card — GPU model and driver, temperature, fan, load, clocks, power,
+memory, and the OC applied-vs-selected state — with a handoff that opens
+this TUI in a terminal, where the sudo prompt lives. Right click shows the
+about section and a Quit that disables the widget; the files and bar slot
+survive, and `omarchy plugin enable <id>` brings it back.
+
+Install under your own plugin id (Omarchy convention: `<username>.<name>`):
+
+```
+./omarchy-plugin/install.sh                     # -> $(whoami).gpu-oc-status
+./omarchy-plugin/install.sh yourname.gpu-oc     # or any id you like
+omarchy restart shell
+omarchy bar put <id> --section right
+```
+
+The installer stamps the id into the manifest and the widget, then copies
+the folder to `~/.config/omarchy/plugins/<id>/` — a copy, not a symlink,
+since the plugin validator rejects links. The collector (`gpu_stats.sh`)
+is standalone: bash + `nvidia-smi` (plus `jq` when present, for the
+selected profile), no shell dependencies — any Linux with an NVIDIA GPU
+can run it, and its pipe-delimited output can feed other bars or scripts.
+The widget itself needs the Omarchy shell's plugin API; Quickshell alone
+is not enough.
 
 ## GPU telemetry
 
