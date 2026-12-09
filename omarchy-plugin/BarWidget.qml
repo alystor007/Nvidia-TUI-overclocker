@@ -7,16 +7,18 @@ import qs.Ui
 
 // Viewer companion for the Nvidia TUI Overclocker (alystor.gpu-oc-status).
 //
-// Pure mirror: reads live GPU stats + OC profile state, never writes
-// anything and never escalates privileges. The TUI is the only doer —
-// the handoff (stats-card footer) opens it in a terminal, where sudo
-// happens.
+// Pure mirror with one exception: the HDR row. The QML itself never
+// writes — the row fires the repo's hdr_toggle.py through bar.run()
+// (no sudo: hyprctl + ~/.config only), and the flip state comes back
+// through the same 3 s poll. Everything else is read-only: the TUI is
+// the doer — the handoff (stats-card footer) opens it in a terminal,
+// where sudo happens.
 //
-// Data: gpu_stats.sh (nvidia-smi + /tmp/gpu_oc_active + profiles.json),
-// polled every 3 s. Bar label is icon-only, plain foreground like the
-// other bar widgets: chip idle, fire when an OC profile is applied,
-// thermometer in red at or above warnTempC. Names and numbers live in
-// the left-click card, never on the bar.
+// Data: gpu_stats.sh (nvidia-smi + /tmp/gpu_oc_active + profiles.json
+// + live hyprctl color state), polled every 3 s. Bar label is icon-only,
+// plain foreground like the other bar widgets: chip idle, fire when an
+// OC profile is applied, thermometer in red at or above warnTempC.
+// Names and numbers live in the left-click card, never on the bar.
 BarWidget {
   id: root
   moduleName: "alystor.gpu-oc-status"
@@ -24,7 +26,7 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   // Keep in sync with manifest.json's version.
-  readonly property string pluginVersion: "0.3.0"
+  readonly property string pluginVersion: "0.4.0"
 
   // Nerd Font md- glyphs: chip = idle, fire = OC applied,
   // thermometer_alert = thermal warn.
@@ -54,6 +56,11 @@ BarWidget {
   property string selectedProfile: ""
   property string tuiScript: ""
   property string driverVersion: ""
+  // HDR toggle (v0.4.0): "on"/"off" show the card row with a check
+  // mark; "multi" (second monitor) or "" (no hyprctl/jq) hides it —
+  // the toggle is single-monitor and the script refuses anyway.
+  property string hdrState: ""
+  property string hdrScript: ""
 
   // --- Popups: mutually exclusive. Both cards carry owner: root, so an
   // outside-click dismissal routes through PopupCard.close() -> root.close()
@@ -79,6 +86,14 @@ BarWidget {
   function openTui() {
     if (!tuiScript || !bar) return
     bar.run("xdg-terminal-exec -e sudo python3 " + tuiScript)
+  }
+
+  // Explicit on/off, never a blind toggle: the 3 s poll can lag the
+  // real state, and hdr_toggle.py refuses a flip that doesn't match
+  // what it sees live. The row re-checks itself on the next poll.
+  function toggleHdr() {
+    if (!hdrScript || !bar) return
+    bar.run("python3 " + hdrScript + " " + (root.hdrState === "on" ? "off" : "on"))
   }
 
   // Filesystem path of the collector beside this QML file. Plugin files can
@@ -140,6 +155,10 @@ BarWidget {
     appliedProfile = sanitizeName(f[12])
     selectedProfile = sanitizeName(f[13])
     tuiScript = f[14]
+    // v0.4.0 fields; a collector that predates them leaves the HDR
+    // row hidden rather than breaking the card.
+    hdrState = f.length > 15 ? sanitizeName(f[15]) : ""
+    hdrScript = f.length > 16 ? f[16] : ""
     hasStats = true
   }
 
@@ -341,6 +360,16 @@ BarWidget {
       PanelSeparator { foreground: root.bar ? root.bar.foreground : Commons.Color.foreground }
 
       StatRow { glyph: "󰈸"; label: strings.t("stats.oc"); value: root.ocStateText }
+
+      PopupMenuRow {
+        visible: root.hdrState === "on" || root.hdrState === "off"
+        text: strings.t("stats.hdr")
+        checked: root.hdrState === "on"
+        onTriggered: {
+          root.toggleHdr()
+          root.statsPopupOpen = false
+        }
+      }
 
       PopupMenuRow {
         visible: root.tuiScript !== ""

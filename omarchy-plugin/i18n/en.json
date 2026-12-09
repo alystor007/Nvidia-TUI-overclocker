@@ -19,5 +19,6 @@
   "stats.ocAppliedSelected": "%1 applied · selected: %2",
   "stats.ocNoneSelected": "none applied · selected: %1",
   "stats.ocNone": "none applied",
+  "stats.hdr": "HDR",
   "stats.openTui": "Open overclocker (TUI)"
 }

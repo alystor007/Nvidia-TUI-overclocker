@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "alystor.gpu-oc-status",
   "name": "GPU OC Status",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "alystor",
-  "description": "Viewer companion for the Nvidia TUI Overclocker: icon-only bar state, live GPU stats card with the TUI handoff, quit from the right-click menu. The TUI stays the only writer.",
+  "description": "Viewer companion for the Nvidia TUI Overclocker: icon-only bar state, live GPU stats card with an HDR toggle and the TUI handoff, quit from the right-click menu. The QML never writes — flips run the repo's hdr_toggle.py, the TUI stays the doer.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
   "barWidget": {

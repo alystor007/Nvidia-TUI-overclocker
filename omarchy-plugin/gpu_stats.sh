@@ -3,15 +3,23 @@
 # Omarchy bar widget. Emits exactly one '|'-separated line on stdout:
 #
 #   name|temp|util_gpu|util_mem|fan|power|power_limit|clock_gfx|
-#   clock_mem|mem_used|mem_total|driver|applied|selected|tui_path
+#   clock_mem|mem_used|mem_total|driver|applied|selected|tui_path|
+#   hdr_state|hdr_path
 #
 # Sources (all read-only — this script never writes anything):
 #   nvidia-smi -i 0                    live GPU stats, unprivileged
 #   /tmp/gpu_oc_active                 profile with OC applied (TUI writes it)
 #   ~/.config/gpu-tui/profiles.json    profile the TUI selected (jq)
+#   hyprctl monitors -j                live color state -> hdr_state (jq)
 #   <script dir>/../gpu_tui.py         handoff target, resolved physically;
 #                                      copy-installs outside the repo fall
 #                                      back to ~/Git/Nvidia-TUI-overclocker
+#                                      (same for hdr_toggle.py -> hdr_path)
+#
+# hdr_state: "on"/"off" for the single monitor (mapped like
+# hypr_monitor.color_from_eotf — PQ/HLG/hdr -> on), "multi" past one
+# output (the toggle is single-monitor), "" when hyprctl or jq are
+# unavailable. The widget hides the HDR row unless on/off.
 #
 # If nvidia-smi fails, the ten stat fields come back empty and the widget
 # degrades to profile-state-only display.
@@ -49,4 +57,32 @@ else
     stat_fields="|||||||||||"
 fi
 
-printf '%s|%s|%s|%s\n' "$stat_fields" "$applied" "$selected" "$tui_path"
+# HDR state for the card's toggle row: the single monitor's live color,
+# mapped like hypr_monitor.color_from_eotf (PQ/HLG/hdr -> on). The
+# toggle script resolves exactly like the TUI — physically, with the
+# ~/Git fallback for copy-installs outside the repo.
+hdr_state=""
+hdr_path=""
+cand="$repo_dir/hdr_toggle.py"
+[ -f "$cand" ] || cand="$HOME/Git/Nvidia-TUI-overclocker/hdr_toggle.py"
+[ -f "$cand" ] && hdr_path="$cand"
+if command -v hyprctl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    mons_json=$(hyprctl monitors -j 2>/dev/null)
+    n_mons=$(printf '%s' "$mons_json" | jq 'length' 2>/dev/null)
+    case "$n_mons" in
+        1)
+            eotf=$(printf '%s' "$mons_json" \
+                   | jq -r '.[0].eotf // .[0].cm // .[0].colorManagementPreset // ""' 2>/dev/null \
+                   | tr '[:upper:]' '[:lower:]')
+            case "$eotf" in
+                *hdr*|pq|hlg) hdr_state="on" ;;
+                *)            hdr_state="off" ;;
+            esac
+            ;;
+        *)
+            [ -n "$n_mons" ] && hdr_state="multi"
+            ;;
+    esac
+fi
+
+printf '%s|%s|%s|%s|%s|%s\n' "$stat_fields" "$applied" "$selected" "$tui_path" "$hdr_state" "$hdr_path"

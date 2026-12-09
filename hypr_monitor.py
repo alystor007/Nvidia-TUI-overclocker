@@ -581,6 +581,74 @@ def parse_module(path: str) -> dict:
     return out
 
 
+# --- HDR snapshot: the revert bookkeeping shared by the TUI's display
+# save hook and hdr_toggle.py (the bar button) — one file, one format,
+# atomic writes. Shape: {output: {tool-owned fields}} holding the state
+# to restore when HDR goes back off. VRR is never snapshotted: the
+# toggle doesn't touch it and every persist carries it forward.
+
+HDR_SNAPSHOT = os.path.join(_HOME, ".config", "gpu-tui", "hdr-snapshot.json")
+
+
+def read_snapshot() -> dict:
+    """The snapshot as {output: {field: value}} — {} when absent or
+    unreadable (a corrupt file counts as no snapshot; the next
+    transition rewrites it)."""
+    try:
+        with open(HDR_SNAPSHOT) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def write_snapshot(snap: dict) -> bool:
+    """Atomic tmp+rename write. An empty dict removes the file —
+    leaving HDR by any path leaves no dangling snapshot."""
+    try:
+        if not snap:
+            os.remove(HDR_SNAPSHOT)
+            return True
+        os.makedirs(os.path.dirname(HDR_SNAPSHOT), exist_ok=True)
+        tmp = HDR_SNAPSHOT + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(snap, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, HDR_SNAPSHOT)
+        return True
+    except FileNotFoundError:
+        return not snap   # empty: already clean; non-empty: nothing written
+    except OSError:
+        return False
+
+
+def capture_display_fields(name: str, mon: dict | None = None) -> dict:
+    """One monitor's pre-HDR tool-owned fields for the snapshot: the
+    module's persisted entry, gap-filled from live state where the
+    module is silent (color from the reported preset, bit depth from
+    currentFormat — 10 like the wizard's default when the format is
+    unknown) so a first-ever snapshot still restores faithfully. SDR
+    values are NOT live-filled: they only exist in the module once the
+    TUI has set them, and filling defaults would make every restored
+    module carry keys the pre-HDR file never had. `mon` is the live
+    monitor dict when the caller already holds one."""
+    mod = dict(parse_module(DISPLAY_LUA).get(name, {}))
+    if mon is None:
+        mon = next((m for m in get_monitors() if m["name"] == name), None)
+    if mon is not None:
+        raw = str(mon.get("eotf", "") or "")
+        if raw:
+            mod["cm"] = color_from_eotf(raw)
+        bd = mon.get("bd")
+        if bd in (8, 10):
+            mod["bitdepth"] = bd
+        mod.setdefault("bitdepth", 10)
+    return {k: v for k, v in mod.items()
+            if k in TOOL_OWNED_FIELDS and k != "vrr"}
+
+
 # The one-time wiring line: require("hypr.monitors-gpu-tui") in
 # hyprland.lua (bootstrap puts ~/.config on package.path, so the
 # module resolves from there). The tool never edits hyprland.lua — it

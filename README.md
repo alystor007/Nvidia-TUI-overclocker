@@ -122,9 +122,17 @@ The bar label is icon-only: a chip when idle, a flame when an OC profile is
 applied, a thermometer in red at 83°C and above. Left click opens the
 stats card — GPU model and driver, temperature, fan, load, clocks, power,
 memory, and the OC applied-vs-selected state — with a handoff that opens
-this TUI in a terminal, where the sudo prompt lives. Right click shows the
-about section and a Quit that disables the widget; the files and bar slot
-survive, and `omarchy plugin enable <id>` brings it back.
+this TUI in a terminal, where the sudo prompt lives. The card also carries
+the one flip the widget performs itself: an **HDR** row, checked while the
+monitor is in HDR. It runs the repo's `hdr_toggle.py` — no sudo, hyprctl
+and `~/.config` only — which snapshots the pre-HDR color state, applies
+HDR with the SDR values the TUI set, and restores the snapshot exactly
+when flipped back off. The TUI's display wizard records the same snapshot
+whenever a save enters HDR, so either path reverts the other's flip; the
+row hides itself past one monitor (the toggle is single-monitor). Right
+click shows the about section and a Quit that disables the widget; the
+files and bar slot survive, and `omarchy plugin enable <id>` brings it
+back.
 
 Install under your own plugin id (Omarchy convention: `<username>.<name>`):
 
@@ -197,6 +205,14 @@ adjusted**. Per monitor:
   it to 10-bit, the link depth those modes want)
 - **SDR brightness** / **SDR saturation** (HDR only)
 - **Enabled** — disable a monitor (shown only with 2+ monitors)
+
+**HDR and the bar button.** A save that brings a monitor into HDR records
+its pre-HDR state (color, bit depth, SDR values) in
+`~/.config/gpu-tui/hdr-snapshot.json` — the same snapshot the bar
+widget's HDR toggle (plugin v0.4.0) reads, so a wizard save is revertable
+from the card exactly like a button flip, and `hdr_toggle.py on|off|
+status` is the script's CLI. A save that stays in HDR keeps the recorded
+state (an SDR tweak never clobbers it); a save that leaves HDR clears it.
 
 **Who owns what.** The Omarchy monitor panel owns mode, scale, position
 and enabled: editing those in the wizard applies them live but the tool

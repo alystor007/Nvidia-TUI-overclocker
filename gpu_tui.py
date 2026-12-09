@@ -37,7 +37,7 @@ try:
 except ImportError:
     hypr_monitor = None
 
-__version__ = "1.4.2"   # bump in the same commit as the git tag
+__version__ = "1.5.0"   # bump in the same commit as the git tag
 
 # ============================================================
 #  SCRIPTS
@@ -720,6 +720,37 @@ def _save_note(applied: list) -> str:
     return "  ".join(parts)
 
 
+def _hdr_snapshot_plan(mons: list):
+    """What the display save should leave in the HDR snapshot, or None
+    when the save changes nothing about it — the hook hdr_toggle.py
+    (the bar button) shares state with. A monitor edited INTO HDR
+    contributes its captured pre-HDR tool-owned fields (live state as
+    it is before the apply, module gap-fill); a monitor already in HDR
+    keeps its entry, so an SDR/VRR-only save never clobbers the true
+    pre-HDR state; a monitor edited OUT of HDR has its entry dropped.
+    The caller commits the plan only after the applies succeed."""
+    if hypr_monitor is None:
+        return None
+    live = {m["name"]: m for m in hypr_monitor.get_monitors()}
+    out = hypr_monitor.read_snapshot()
+    changed = False
+    for m in mons:
+        if len(_display_rule(m)) <= 1:
+            continue  # nothing edited — state cannot shift
+        name = m["name"]
+        cur = hypr_monitor.color_from_eotf(str(live.get(name, {}).get("eotf", "")))
+        want = m["opts"].get("color", "srgb")
+        if want == "hdr" and cur != "hdr":
+            entry = hypr_monitor.capture_display_fields(name, live.get(name))
+            if entry:
+                out[name] = entry
+                changed = True
+        elif want != "hdr" and cur == "hdr" and name in out:
+            del out[name]
+            changed = True
+    return out if changed else None
+
+
 # --- display wizard (port of the jumpstart field-box wizard) ---
 
 _DISPLAY_ALL_FIELDS = (
@@ -997,6 +1028,14 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
     # outlives a failed apply), then persist the tool-owned fields of
     # the monitors whose apply succeeded. A monitor with no edits is
     # not applied at all — an untouched save changes nothing.
+
+    # HDR snapshot hook: captured pre-apply (live still shows the old
+    # state), committed only when the applies succeed — the same
+    # snapshot hdr_toggle.py reads and writes, so the bar button can
+    # revert what the TUI recorded, and a TUI save that enters HDR is
+    # revertable exactly like a button flip.
+    snap_pending = _hdr_snapshot_plan(mons)
+
     errs = []
     applied = []
     for m in mons:
@@ -1010,6 +1049,11 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
             errs.append(f"{m['name']}: {out}")
     if errs:
         return "[err] " + "; ".join(errs)
+    snap_failed = False
+    if snap_pending is not None and hypr_monitor is not None:
+        # snap_pending is only non-None when hypr_monitor exists; the
+        # explicit check keeps the union honest for type checkers.
+        snap_failed = not hypr_monitor.write_snapshot(snap_pending)
     if not applied:
         return "[display] no changes — nothing applied"
     okp = hypr_monitor.persist_file(hypr_monitor.DISPLAY_LUA,
@@ -1025,6 +1069,9 @@ def display_wizard(stdscr, sh: int, sw: int, mons: list, sel: int) -> str:
         # Tool-owned fields were written to the module, but nothing
         # loads it — "persisted" would be a lie without this note.
         msg += "  [warn] module not wired — persistence inactive"
+    if snap_failed:
+        msg += ("  [warn] HDR snapshot not saved — the HDR button "
+                "cannot revert this save")
     return msg
 
 
